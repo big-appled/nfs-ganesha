@@ -25,9 +25,13 @@ add_subdirectory(Stackable_FSALs)
 # Add the directory for Pseudo FSAL
 add_subdirectory(FSAL_PSEUDO)
 
-if(USE_FSAL_VFS OR USE_FSAL_LUSTRE OR USE_FSAL_XFS)
+if(USE_FSAL_VFS OR USE_FSAL_LUSTRE OR USE_FSAL_XFS OR USE_FSAL_SWFS)
   add_subdirectory(FSAL_VFS)
-endif(USE_FSAL_VFS OR USE_FSAL_LUSTRE OR USE_FSAL_XFS)
+endif(USE_FSAL_VFS OR USE_FSAL_LUSTRE OR USE_FSAL_XFS OR USE_FSAL_SWFS)
+
+if(USE_FSAL_SWFS)
+  add_subdirectory(FSAL_SWFS)
+endif(USE_FSAL_SWFS)
 
 # All we need to do here is control the
 # build of chosen fsals

@@ -1795,6 +1795,10 @@ static fsal_status_t handle_to_wire(const struct fsal_obj_handle *obj_hdl,
 
 	myself = container_of(obj_hdl, struct vfs_fsal_obj_handle, obj_handle);
 
+	if (myself->sub_ops != NULL && myself->sub_ops->handle_to_wire != NULL)
+		return myself->sub_ops->handle_to_wire(obj_hdl, output_type,
+						       fh_desc);
+
 	if (obj_hdl->fsal != obj_hdl->fs->fsal) {
 		/* Log, but allow digest */
 		LogDebug(COMPONENT_FSAL,

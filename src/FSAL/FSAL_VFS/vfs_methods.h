@@ -50,12 +50,24 @@ struct vfs_fsal_module {
 };
 
 /*
+ * Optional export level sub-FSAL operations.  A sub-FSAL that needs to
+ * control how a wire handle is turned into a host object handle installs
+ * its own vector here.
+ */
+struct vfs_subfsal_export_ops {
+	fsal_status_t (*wire_to_host)(struct fsal_export *exp_hdl,
+				      fsal_digesttype_t in_type,
+				      struct gsh_buffdesc *fh_desc, int flags);
+};
+
+/*
  * VFS internal export
  */
 struct vfs_fsal_export {
 	struct fsal_export export;
 	int fsid_type;
 	bool async_hsm_restore;
+	struct vfs_subfsal_export_ops *sub_exp_ops; /*< Optional subfsal ops */
 };
 
 #define EXPORT_VFS_FROM_FSAL(fsal) \
@@ -148,6 +160,19 @@ struct vfs_subfsal_obj_ops {
 	fsal_status_t (*setattrs)(struct vfs_fsal_obj_handle *vfs_hdl, int fd,
 				  attrmask_t request_mask,
 				  struct fsal_attrlist *attrib_set);
+	/**
+	 * @brief Encode a sub-fsal specific wire handle
+	 *
+	 * When set, it replaces the VFS inode based handle encoding.
+	 */
+	fsal_status_t (*handle_to_wire)(const struct fsal_obj_handle *obj_hdl,
+					fsal_digesttype_t output_type,
+					struct gsh_buffdesc *fh_desc);
+	/**
+	 * @brief Provide a stable cache key for the object handle
+	 */
+	void (*handle_to_key)(struct fsal_obj_handle *obj_hdl,
+			      struct gsh_buffdesc *fh_desc);
 };
 
 struct vfs_fd {

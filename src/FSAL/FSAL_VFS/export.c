@@ -297,8 +297,15 @@ static fsal_status_t wire_to_host(struct fsal_export *exp_hdl,
 				  struct gsh_buffdesc *fh_desc, int flags)
 {
 	struct fsal_filesystem *fs;
+	struct vfs_fsal_export *myself =
+		container_of(exp_hdl, struct vfs_fsal_export, export);
 	bool dummy;
 	vfs_file_handle_t *fh = NULL;
+
+	if (myself->sub_exp_ops != NULL &&
+	    myself->sub_exp_ops->wire_to_host != NULL)
+		return myself->sub_exp_ops->wire_to_host(exp_hdl, in_type,
+							 fh_desc, flags);
 
 	vfs_alloc_handle(fh);
 
