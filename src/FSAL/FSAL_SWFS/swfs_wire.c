@@ -35,6 +35,22 @@ bool swfs_object_id_equal(const struct swfs_object_id *a,
 	return memcmp(a->bytes, b->bytes, SWFS_OBJID_SIZE) == 0;
 }
 
+int swfs_object_id_from_ino(uint64_t ino, struct swfs_object_id *id)
+{
+	int i;
+
+	if (ino == 0)
+		return -ENOENT;
+
+	memset(id, 0, sizeof(*id));
+
+	/* Big endian in the low 8 bytes keeps handles readable in traces. */
+	for (i = 0; i < 8; i++)
+		id->bytes[SWFS_OBJID_SIZE - 1 - i] = (ino >> (8 * i)) & 0xff;
+
+	return 0;
+}
+
 size_t swfs_handle_encode(const struct swfs_object_id *id,
 			  const uint8_t cluster[SWFS_CLUSTER_UUID_SIZE],
 			  void *buf, size_t buflen)

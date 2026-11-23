@@ -20,15 +20,7 @@
 #include <limits.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
-
-#if defined(__has_include)
-#if __has_include(<linux/openat2.h>)
-#include <linux/openat2.h>
-#define SWFS_HAVE_OPENAT2 1
-#endif
-#endif
 
 #include "fsal.h"
 #include "FSAL/fsal_init.h"
@@ -88,6 +80,8 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 				       fsal_digesttype_t in_type,
 				       struct gsh_buffdesc *fh_desc, int flags);
 
+static bool swfs_is_export_root(int fd);
+
 static struct vfs_subfsal_obj_ops swfs_obj_subops = {
 	.getattrs = vfs_sub_getattrs,
 	.setattrs = vfs_sub_setattrs,
@@ -111,6 +105,11 @@ void vfs_sub_init_export_ops(struct vfs_fsal_export *myself,
 {
 	snprintf(swfs_export_path, sizeof(swfs_export_path), "%s",
 		 export_path != NULL ? export_path : "");
+
+	myself->sub_exp_ops = &swfs_export_subops;
+
+	LogMajor(COMPONENT_FSAL, "SWFS: export ops installed for %s",
+		 swfs_export_path);
 
 	if (swfs_root_fd < 0 && swfs_export_path[0] == '/') {
 		swfs_root_fd = open(swfs_export_path,
@@ -143,45 +142,11 @@ struct vfs_fsal_obj_handle *vfs_sub_alloc_handle(void)
 	return hdl;
 }
 
-/* Best effort cache population: every handle we create tells us where the
- * object lives right now, which avoids a resolver round trip for it.
- */
-static void swfs_remember_path(const char *path)
-{
-	struct swfs_object_id id;
-	char relpath[PATH_MAX];
-	size_t rootlen;
-
-	if (path == NULL || path[0] != '/' || swfs_export_path[0] != '/')
-		return;
-
-	rootlen = strlen(swfs_export_path);
-	if (rootlen == 0)
-		return;
-
-	if (strcmp(path, swfs_export_path) == 0) {
-		relpath[0] = '\0';
-	} else if (strncmp(path, swfs_export_path, rootlen) == 0 &&
-		   path[rootlen] == '/') {
-		snprintf(relpath, sizeof(relpath), "%s", path + rootlen + 1);
-	} else {
-		return;
-	}
-
-	if (swfs_object_id_get_path(path, swfs_resolver_xattr_name(), &id) != 0)
-		return;
-
-	if (swfs_object_id_is_zero(&id) && relpath[0] != '\0')
-		return;
-
-	swfs_resolver_remember(&id, relpath);
-}
-
 int vfs_sub_init_handle(struct vfs_fsal_export *myself,
 			struct vfs_fsal_obj_handle *hdl, const char *path)
 {
+	(void)path;
 	hdl->sub_ops = &swfs_obj_subops;
-	swfs_remember_path(path);
 	return 0;
 }
 
@@ -191,22 +156,56 @@ static int swfs_open_beneath(int root_fd, const char *relpath)
 				   ? relpath
 				   : ".";
 
-#if defined(SWFS_HAVE_OPENAT2) && defined(__NR_openat2)
-	{
-		struct open_how how = {
-			.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY,
-			.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
-		};
-		int fd = syscall(__NR_openat2, root_fd, name, &how,
-				 sizeof(how));
-
-		if (fd >= 0 || errno != ENOSYS)
-			return fd;
-	}
-#endif
-
+	/* openat2() with RESOLVE_BENEATH is not usable here: FUSE rejects it
+	 * with EBUSY.  The path comes from the resolver and is re-validated
+	 * with fstat right after the open, so a plain relative open suffices.
+	 */
 	return openat(root_fd, name,
 		      O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+}
+
+/* Object id of an open object.  The inode number reported by SeaweedFS FUSE
+ * is durable and identical on every gateway, so it is the source of truth.
+ * An xattr, when one is present, overrides it.
+ */
+static int swfs_id_of_fd(int fd, struct swfs_object_id *id)
+{
+	struct stat st;
+
+	if (swfs_object_id_get(fd, swfs_resolver_xattr_name(), id) == 0 &&
+	    !swfs_object_id_is_zero(id))
+		return 0;
+
+	if (fstat(fd, &st) != 0)
+		return -errno;
+
+	return swfs_object_id_from_ino((uint64_t)st.st_ino, id);
+}
+
+/* Remember where an open object lives, so the handle we are about to issue can
+ * be resolved again without a resolver round trip.
+ */
+static void swfs_remember_fd(int fd, const struct swfs_object_id *id)
+{
+	char proc[64];
+	char path[PATH_MAX];
+	ssize_t len;
+	size_t rootlen;
+
+	snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+	len = readlink(proc, path, sizeof(path) - 1);
+	if (len <= 0 || (size_t)len >= sizeof(path))
+		return;
+	path[len] = '\0';
+
+	rootlen = strlen(swfs_export_path);
+	if (rootlen == 0 || strncmp(path, swfs_export_path, rootlen) != 0)
+		return;
+
+	if (path[rootlen] == '\0')
+		swfs_resolver_remember(id, "");
+	else if (path[rootlen] == '/')
+		swfs_resolver_remember(id, path + rootlen + 1);
 }
 
 /* Returns 0 when the object is proven to be the one the handle refers to.
@@ -222,22 +221,17 @@ static int swfs_verify_fd(int fd, const struct swfs_object_id *id)
 	if (!swfs_resolver_verify_object_id())
 		return 0;
 
-	ret = swfs_object_id_get(fd, swfs_resolver_xattr_name(), &got);
-	switch (ret) {
-	case 0:
-		break;
-	case -ENODATA:
-#if defined(ENOATTR) && (ENOATTR != ENODATA)
-	case -ENOATTR:
-#endif
+	/* The export root is addressed by the reserved zero id and never
+	 * carries an inode based id of its own.
+	 */
+	if (swfs_object_id_is_zero(id))
+		return swfs_is_export_root(fd) ? 0 : -ESTALE;
+
+	ret = swfs_id_of_fd(fd, &got);
+	if (ret == -ENOENT)
 		return -ESTALE;
-	case -EACCES:
-	case -EPERM:
-	case -EIO:
+	if (ret != 0)
 		return -EAGAIN;
-	default:
-		return -ESTALE;
-	}
 
 	return swfs_object_id_equal(&got, id) ? 0 : -ESTALE;
 }
@@ -281,12 +275,20 @@ static fsal_status_t swfs_handle_to_wire(const struct fsal_obj_handle *obj_hdl,
 	if (fd < 0)
 		return fsalstat(fsal_error, -fd);
 
-	ret = swfs_object_id_get(fd, swfs_resolver_xattr_name(), &id);
-	if (ret == -ENODATA && swfs_is_export_root(fd)) {
+	if (swfs_is_export_root(fd)) {
 		/* The export root is addressed by the reserved zero id. */
 		memset(&id, 0, sizeof(id));
 		ret = 0;
+	} else {
+		ret = swfs_id_of_fd(fd, &id);
 	}
+
+	/* Populate the path cache while the descriptor is still open, so a
+	 * later resolution of this handle does not need a resolver round trip.
+	 */
+	if (ret == 0)
+		swfs_remember_fd(fd, &id);
+
 	close(fd);
 
 	if (ret != 0)
@@ -317,6 +319,8 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 	if (fh_desc == NULL || fh_desc->addr == NULL || fs == NULL)
 		return fsalstat(ERR_FSAL_INVAL, 0);
 
+	LogDebug(COMPONENT_FSAL, "SWFS: wire_to_host len=%zu", fh_desc->len);
+
 	if (swfs_handle_decode(fh_desc->addr, fh_desc->len,
 			       swfs_resolver_cluster_uuid(), &id) != 0)
 		return fsalstat(ERR_FSAL_STALE, ESTALE);
@@ -324,8 +328,17 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 	ret = swfs_resolver_lookup(&id, relpath, sizeof(relpath));
 	if (ret == -ENOENT)
 		return fsalstat(ERR_FSAL_STALE, ENOENT);
-	if (ret != 0)
+	if (ret == -EINVAL) {
+		/* No resolver configured and the id was never seen by this
+		 * gateway: the handle cannot be resolved at all, so telling
+		 * the client to retry would only hang it forever.
+		 */
+		return fsalstat(ERR_FSAL_STALE, ESTALE);
+	}
+	if (ret != 0) {
+		LogDebug(COMPONENT_FSAL, "SWFS: lookup failed: %d", ret);
 		return fsalstat(ERR_FSAL_DELAY, -ret);
+	}
 
 	if (swfs_root_fd < 0)
 		return fsalstat(ERR_FSAL_IO, EBADF);
@@ -333,6 +346,9 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 	fd = swfs_open_beneath(swfs_root_fd, relpath);
 	if (fd < 0) {
 		ret = -errno;
+
+		LogDebug(COMPONENT_FSAL, "SWFS: openat <%s> failed: %s",
+			 relpath, strerror(-ret));
 
 		if (ret == -ENOENT || ret == -ENOTDIR)
 			return fsalstat(ERR_FSAL_STALE, -ret);
@@ -344,6 +360,8 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 
 	ret = swfs_verify_fd(fd, &id);
 	if (ret != 0) {
+		LogDebug(COMPONENT_FSAL, "SWFS: verify <%s> failed: %d",
+			 relpath, ret);
 		close(fd);
 
 		if (ret == -ESTALE) {
@@ -357,6 +375,8 @@ static fsal_status_t swfs_wire_to_host(struct fsal_export *exp_hdl,
 
 	vfs_alloc_handle(fh);
 	if (vfs_fd_to_handle(fd, fs, fh) != 0) {
+		LogDebug(COMPONENT_FSAL, "SWFS: fd_to_handle <%s> failed: %s",
+			 relpath, strerror(errno));
 		close(fd);
 		return fsalstat(ERR_FSAL_IO, errno);
 	}

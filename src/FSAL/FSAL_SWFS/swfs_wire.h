@@ -70,6 +70,16 @@ int swfs_object_id_get(int fd, const char *xattr_name,
 int swfs_object_id_get_path(const char *path, const char *xattr_name,
 			    struct swfs_object_id *id);
 
+/**
+ * @brief Build an object id from the inode number reported by st_ino
+ *
+ * SeaweedFS FUSE exposes a durable, cluster wide inode through stat(), so the
+ * inode number is the primary source of the object id.
+ *
+ * @return 0 on success, -ENOENT when the inode number is unusable
+ */
+int swfs_object_id_from_ino(uint64_t ino, struct swfs_object_id *id);
+
 void swfs_object_id_format(const struct swfs_object_id *id, char *out,
 			   size_t outlen);
 
