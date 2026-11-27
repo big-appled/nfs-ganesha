@@ -300,6 +300,7 @@ goption(USE_FSAL_PROXY_V4 "build PROXY_V4 FSAL shared library" ON)
 goption(USE_FSAL_PROXY_V3 "build PROXY_V3 FSAL shared library" ON)
 goption(USE_FSAL_VFS "build VFS FSAL shared library" ON)
 goption(USE_FSAL_SWFS "build SeaweedFS NFS gateway FSAL shared library" ON)
+goption(USE_FSAL_SWFSHTTP "build SeaweedFS HTTP FSAL shared library" ON)
 goption(USE_FSAL_LUSTRE "build LUSTRE FSAL shared library" ON)
 goption(USE_FSAL_LIZARDFS "build LIZARDFS FSAL shared library" OFF)
 goption(USE_FSAL_KVSFS "build KVSFS FSAL shared library" ON)
@@ -953,6 +954,9 @@ gopt_test(USE_FSAL_SAUNAFS)
 
 gopt_test(USE_FSAL_MEM)
 # MEM has no dependencies
+
+gopt_test(USE_FSAL_SWFSHTTP)
+# SWFSHTTP uses libcurl, checked in its own CMakeLists.txt
 
 # sort out which allocator to use
 if(${ALLOCATOR} STREQUAL "jemalloc")

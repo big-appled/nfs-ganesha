@@ -33,6 +33,10 @@ if(USE_FSAL_SWFS)
   add_subdirectory(FSAL_SWFS)
 endif(USE_FSAL_SWFS)
 
+if(USE_FSAL_SWFSHTTP)
+  add_subdirectory(FSAL_SWFSHTTP)
+endif(USE_FSAL_SWFSHTTP)
+
 # All we need to do here is control the
 # build of chosen fsals
 if(USE_FSAL_PROXY_V4)
