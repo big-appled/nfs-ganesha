@@ -25,9 +25,18 @@
 #include "gsh_list.h"
 
 #define SWFSHTTP_NAME "SWFSHTTP"
-#define SWFSHTTP_HANDLE_SIZE 36
 #define SWFSHTTP_UUID_SIZE 16
 #define SWFSHTTP_OBJID_SIZE 16
+
+/* Wire file handle formats:
+ *   v1: version(1) flags(1) cluster_uuid(16) objid(8)                      = 36
+ *   v2: version(1) flags(1) cluster_uuid(16) objid(8) pathlen(2,BE) path   = 28 + pathlen
+ * v2 embeds the filer path so that any gateway of the same cluster can
+ * resolve the handle without a shared id->path map. */
+#define SWFSHTTP_HANDLE_V1_SIZE 36
+#define SWFSHTTP_HANDLE_V2_HDR 28
+#define SWFSHTTP_HANDLE_V2_PATH_MAX 96
+#define SWFSHTTP_HANDLE_MAX (SWFSHTTP_HANDLE_V2_HDR + SWFSHTTP_HANDLE_V2_PATH_MAX)
 
 /* Synthetic ids for objects that have no filer inode yet.  Filer inodes are
  * positive int64 values, so the top bit is free. */
@@ -115,7 +124,8 @@ struct swfshttp_obj {
 	struct swfshttp_export *exp;
 	uint64_t ino;
 	struct swfshttp_spool spool;
-	uint8_t wire[SWFSHTTP_HANDLE_SIZE];
+	uint8_t wire[SWFSHTTP_HANDLE_MAX];
+	size_t wire_len;
 };
 
 static inline struct swfshttp_obj *swfshttp_obj_of(struct fsal_obj_handle *h)
@@ -229,8 +239,11 @@ uint32_t swfshttp_mode_to_posix(uint32_t mode);
 
 int swfshttp_obj_path(struct swfshttp_obj *o, char *out, size_t outlen);
 
+/* Allocates an object.  path may be NULL for objects whose location is not
+ * known yet (it is then resolved lazily from the map). */
 struct swfshttp_obj *swfshttp_obj_alloc(struct swfshttp_export *exp,
-					uint64_t ino, object_file_type_t type);
+					uint64_t ino, object_file_type_t type,
+					const char *path);
 void swfshttp_fill_attrs(struct swfshttp_export *exp,
 			 const struct swfshttp_meta *m, uint64_t id,
 			 struct fsal_attrlist *attrs);
@@ -244,10 +257,15 @@ fsal_status_t swfshttp_make_obj(struct swfshttp_export *exp, const char *path,
 				struct fsal_attrlist *attrs_out);
 fsal_status_t swfshttp_flush(struct swfshttp_obj *o);
 
+/* Encode a v2 handle when path fits in SWFSHTTP_HANDLE_V2_PATH_MAX,
+ * otherwise fall back to the v1 (id only) format.  Returns the length. */
 int swfshttp_handle_encode(const uint8_t uuid[SWFSHTTP_UUID_SIZE], uint64_t ino,
-			   uint8_t *out, size_t outlen);
+			   const char *path, uint8_t *out, size_t outlen);
+/* Decode either v1 or v2.  For v2, path_out receives the embedded path
+ * (may be NULL). */
 int swfshttp_handle_decode(const uint8_t uuid[SWFSHTTP_UUID_SIZE],
-			   const void *buf, size_t len, uint64_t *ino);
+			   const void *buf, size_t len, uint64_t *ino,
+			   char *path_out, size_t path_outlen);
 
 void swfshttp_handle_ops_init(struct fsal_obj_ops *ops);
 

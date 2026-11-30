@@ -108,14 +108,17 @@ static fsal_status_t swfshttp_wire_to_host(struct fsal_export *exp_hdl,
 	if (in_type != FSAL_DIGEST_NFSV4)
 		return fsalstat(ERR_FSAL_NOTSUPP, ENOTSUP);
 
-	if (fh_desc->len != SWFSHTTP_HANDLE_SIZE)
+	if (fh_desc->len < SWFSHTTP_HANDLE_V1_SIZE ||
+	    fh_desc->len > SWFSHTTP_HANDLE_MAX)
 		return fsalstat(ERR_FSAL_BADHANDLE, 0);
 
-	if (p[0] != 1 || memcmp(p + 2, SWFSHTTP.cluster_bytes,
-				SWFSHTTP_UUID_SIZE) != 0)
+	if ((p[0] != 1 && p[0] != 2) ||
+	    memcmp(p + 2, SWFSHTTP.cluster_bytes, SWFSHTTP_UUID_SIZE) != 0)
 		return fsalstat(ERR_FSAL_STALE, ESTALE);
 
-	fh_desc->len = SWFSHTTP_HANDLE_SIZE;
+	if (p[0] == 1 && fh_desc->len != SWFSHTTP_HANDLE_V1_SIZE)
+		return fsalstat(ERR_FSAL_BADHANDLE, 0);
+
 	return fsalstat(ERR_FSAL_NO_ERROR, 0);
 }
 
@@ -126,20 +129,30 @@ static fsal_status_t swfshttp_create_handle(struct fsal_export *exp_hdl,
 {
 	struct swfshttp_export *myself = swfshttp_export_of(exp_hdl);
 	struct swfshttp_meta m;
+	char hpath[SWFSHTTP_HANDLE_V2_PATH_MAX + 1];
 	char path[PATH_MAX];
 	uint64_t ino = 0;
 	fsal_status_t st;
 	int rc;
 
+	hpath[0] = '\0';
 	rc = swfshttp_handle_decode(SWFSHTTP.cluster_bytes, hdl_desc->addr,
-				    hdl_desc->len, &ino);
+				    hdl_desc->len, &ino, hpath, sizeof(hpath));
 	if (rc != 0)
 		return fsalstat(ERR_FSAL_STALE, ESTALE);
 
 	if (ino != 0 && ino == myself->root_ino) {
 		snprintf(path, sizeof(path), "%s", myself->root_path);
-	} else if (swfshttp_map_get(&myself->map, ino, path, sizeof(path)) !=
+	} else if (swfshttp_map_get(&myself->map, ino, path, sizeof(path)) ==
 		   0) {
+		/* Fast path: this gateway already knows the id. */
+	} else if (hpath[0] != '\0') {
+		/* The handle carries its path (v2); any gateway of the same
+		 * cluster can resolve it without prior state.  The id is
+		 * re-validated against the filer inode below, so a renamed
+		 * or recreated object cannot alias to a wrong handle. */
+		snprintf(path, sizeof(path), "%s", hpath);
+	} else {
 		LogDebug(COMPONENT_FSAL,
 			 "SWFSHTTP: no path for ino %llu, returning ESTALE",
 			 (unsigned long long)ino);
@@ -156,6 +169,10 @@ static fsal_status_t swfshttp_create_handle(struct fsal_export *exp_hdl,
 		swfshttp_map_remove(&myself->map, ino);
 		return fsalstat(ERR_FSAL_STALE, ESTALE);
 	}
+
+	/* Pin the id -> path mapping so later handle_to_wire calls on this
+	 * gateway keep resolving locally. */
+	(void)swfshttp_map_put(&myself->map, ino, path);
 
 	return swfshttp_make_obj(myself, path, &m, handle, attrs_out);
 }

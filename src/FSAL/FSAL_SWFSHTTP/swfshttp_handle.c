@@ -142,9 +142,12 @@ static void fill_synth_attrs(struct swfshttp_obj *o,
 /* ------------------------------------------------------------------ */
 
 struct swfshttp_obj *swfshttp_obj_alloc(struct swfshttp_export *exp,
-					uint64_t ino, object_file_type_t type)
+					uint64_t ino, object_file_type_t type,
+					const char *path)
 {
 	struct swfshttp_obj *o;
+	char resolved[PATH_MAX];
+	int wlen;
 
 	o = gsh_calloc(1, sizeof(*o), MEM_COMP_FSAL);
 	o->exp = exp;
@@ -160,8 +163,13 @@ struct swfshttp_obj *swfshttp_obj_alloc(struct swfshttp_export *exp,
 	o->obj.fsid.major = SWFSHTTP.fsid_major;
 	o->obj.fsid.minor = 0;
 
-	swfshttp_handle_encode(SWFSHTTP.cluster_bytes, ino, o->wire,
-			       sizeof(o->wire));
+	if (path == NULL && exp != NULL &&
+	    swfshttp_map_get(&exp->map, ino, resolved, sizeof(resolved)) == 0)
+		path = resolved;
+
+	wlen = swfshttp_handle_encode(SWFSHTTP.cluster_bytes, ino, path,
+				      o->wire, sizeof(o->wire));
+	o->wire_len = wlen > 0 ? (size_t)wlen : 0;
 
 	return o;
 }
@@ -241,7 +249,7 @@ fsal_status_t swfshttp_make_obj(struct swfshttp_export *exp, const char *path,
 	object_file_type_t type = swfshttp_mode_to_type(m->mode);
 	uint64_t id = swfshttp_resolve_id(exp, path, m->inode);
 
-	o = swfshttp_obj_alloc(exp, id, type);
+	o = swfshttp_obj_alloc(exp, id, type, path);
 
 	*handle = &o->obj;
 	if (attrs_out != NULL)
@@ -255,32 +263,56 @@ fsal_status_t swfshttp_make_obj(struct swfshttp_export *exp, const char *path,
 /* ------------------------------------------------------------------ */
 
 int swfshttp_handle_encode(const uint8_t uuid[SWFSHTTP_UUID_SIZE], uint64_t ino,
-			   uint8_t *out, size_t outlen)
+			   const char *path, uint8_t *out, size_t outlen)
 {
+	size_t plen = 0;
 	int i;
 
-	if (outlen < SWFSHTTP_HANDLE_SIZE)
+	if (path != NULL)
+		plen = strlen(path);
+
+	if (plen > 0 && plen <= SWFSHTTP_HANDLE_V2_PATH_MAX &&
+	    outlen >= SWFSHTTP_HANDLE_V2_HDR + plen) {
+		memset(out, 0, SWFSHTTP_HANDLE_V2_HDR);
+		out[0] = 2; /* version */
+		out[1] = 0; /* flags */
+		memcpy(out + 2, uuid, SWFSHTTP_UUID_SIZE);
+		for (i = 0; i < 8; i++)
+			out[18 + i] = (uint8_t)(ino >> (56 - 8 * i));
+		out[26] = (uint8_t)(plen >> 8);
+		out[27] = (uint8_t)(plen & 0xff);
+		memcpy(out + SWFSHTTP_HANDLE_V2_HDR, path, plen);
+		return SWFSHTTP_HANDLE_V2_HDR + plen;
+	}
+
+	if (outlen < SWFSHTTP_HANDLE_V1_SIZE)
 		return -EINVAL;
 
-	memset(out, 0, SWFSHTTP_HANDLE_SIZE);
+	memset(out, 0, SWFSHTTP_HANDLE_V1_SIZE);
 	out[0] = 1; /* version */
 	out[1] = 0; /* flags */
 	memcpy(out + 2, uuid, SWFSHTTP_UUID_SIZE);
 	for (i = 0; i < 8; i++)
 		out[18 + i] = (uint8_t)(ino >> (56 - 8 * i));
-	return SWFSHTTP_HANDLE_SIZE;
+	return SWFSHTTP_HANDLE_V1_SIZE;
 }
 
 int swfshttp_handle_decode(const uint8_t uuid[SWFSHTTP_UUID_SIZE],
-			   const void *buf, size_t len, uint64_t *ino)
+			   const void *buf, size_t len, uint64_t *ino,
+			   char *path_out, size_t path_outlen)
 {
 	const uint8_t *p = buf;
 	uint64_t v = 0;
+	size_t plen;
 	int i;
 
-	if (len != SWFSHTTP_HANDLE_SIZE)
+	if (path_out != NULL && path_outlen > 0)
+		path_out[0] = '\0';
+
+	if (len != SWFSHTTP_HANDLE_V1_SIZE &&
+	    (len < SWFSHTTP_HANDLE_V2_HDR || len > SWFSHTTP_HANDLE_MAX))
 		return -ESTALE;
-	if (p[0] != 1)
+	if (p[0] != 1 && p[0] != 2)
 		return -ESTALE;
 	if (memcmp(p + 2, uuid, SWFSHTTP_UUID_SIZE) != 0)
 		return -ESTALE;
@@ -288,6 +320,15 @@ int swfshttp_handle_decode(const uint8_t uuid[SWFSHTTP_UUID_SIZE],
 	for (i = 0; i < 8; i++)
 		v = (v << 8) | p[18 + i];
 	*ino = v;
+
+	if (p[0] == 2 && path_out != NULL && path_outlen > 0) {
+		plen = ((size_t)p[26] << 8) | p[27];
+		if (len != SWFSHTTP_HANDLE_V2_HDR + plen ||
+		    plen >= path_outlen)
+			return -ESTALE;
+		memcpy(path_out, p + SWFSHTTP_HANDLE_V2_HDR, plen);
+		path_out[plen] = '\0';
+	}
 	return 0;
 }
 
@@ -1182,7 +1223,8 @@ static fsal_status_t swfshttp_open2(
 			 * trip off the OPEN path. */
 			uint64_t id = swfshttp_resolve_id(dir->exp, child, 0);
 
-			o = swfshttp_obj_alloc(dir->exp, id, REGULAR_FILE);
+			o = swfshttp_obj_alloc(dir->exp, id, REGULAR_FILE,
+					       child);
 			allocated = &o->obj;
 			pthread_mutex_lock(&o->spool.lock);
 			st = spool_discard(o);
@@ -1374,10 +1416,10 @@ static fsal_status_t swfshttp_handle_to_wire(
 
 	switch (output_type) {
 	case FSAL_DIGEST_NFSV4:
-		if (fh_desc->len < SWFSHTTP_HANDLE_SIZE)
+		if (fh_desc->len < o->wire_len || o->wire_len == 0)
 			return fsalstat(ERR_FSAL_TOOSMALL, 0);
-		memcpy(fh_desc->addr, o->wire, SWFSHTTP_HANDLE_SIZE);
-		fh_desc->len = SWFSHTTP_HANDLE_SIZE;
+		memcpy(fh_desc->addr, o->wire, o->wire_len);
+		fh_desc->len = o->wire_len;
 		return fsalstat(ERR_FSAL_NO_ERROR, 0);
 	default:
 		return fsalstat(ERR_FSAL_SERVERFAULT, 0);
@@ -1390,7 +1432,7 @@ static void swfshttp_handle_to_key(struct fsal_obj_handle *obj_hdl,
 	struct swfshttp_obj *o = swfshttp_obj_of(obj_hdl);
 
 	fh_desc->addr = o->wire;
-	fh_desc->len = SWFSHTTP_HANDLE_SIZE;
+	fh_desc->len = o->wire_len;
 }
 
 void swfshttp_handle_ops_init(struct fsal_obj_ops *ops)
